@@ -42,6 +42,19 @@ interface PendingLoreUpdate {
   createdAt: number;
 }
 
+interface PendingLoreMerge {
+  id: string;
+  newName: string;
+  newCategory: LoreCategory;
+  existingDisplayName: string;
+  existingKeys: string[];
+  existingText: string;
+  proposedDisplayName: string;
+  proposedKeys: string[];
+  proposedText: string;
+  createdAt: number;
+}
+
 interface EnrichResult {
   entryDisplayName: string;
   entryKeys: string[];
@@ -63,9 +76,11 @@ interface ScriptStorage {
   settings: ScriptSettings;
   pendingEntries: PendingLoreEntry[];
   pendingUpdates: PendingLoreUpdate[];
+  pendingMerges: PendingLoreMerge[];
   acceptedEntryIds: string[];
   rejectedNames: string[];
   dismissedUpdateNames: string[];
+  rejectedMergeNames: string[];
   lastProcessedSectionId: number | null;
   charsSinceLastScan: number;
   loreCategoryId: string | null;
@@ -108,9 +123,11 @@ const DEFAULT_STORAGE: ScriptStorage = {
   settings: DEFAULT_SETTINGS,
   pendingEntries: [],
   pendingUpdates: [],
+  pendingMerges: [],
   acceptedEntryIds: [],
   rejectedNames: [],
   dismissedUpdateNames: [],
+  rejectedMergeNames: [],
   lastProcessedSectionId: null,
   charsSinceLastScan: 0,
   loreCategoryId: null,
@@ -132,7 +149,13 @@ let enrichEditedText = '';
 // Update detection state
 let editingUpdateId: string | null = null;
 let editingUpdateText: string = '';
-let scanPhase: '' | 'identifying' | 'generating' | 'checking-updates' = '';
+let scanPhase: '' | 'identifying' | 'generating' | 'processing-merges' | 'checking-updates' = '';
+
+// Merge editing state
+let editingMergeId: string | null = null;
+let editingMergeDisplayName: string = '';
+let editingMergeKeys: string = '';
+let editingMergeText: string = '';
 
 // Maximum characters to send to the LLM per call
 const MAX_INPUT_TEXT = 6000;
@@ -325,6 +348,68 @@ async function updateLorebookEntry(rawEntry: any, newText: string): Promise<bool
   }
 }
 
+/**
+ * Updates an existing lorebook entry's displayName, keys, AND text using a three-strategy fallback.
+ * Used for identity merges where all fields need updating.
+ */
+async function updateLorebookEntryFull(
+  rawEntry: any,
+  newDisplayName: string,
+  newKeys: string[],
+  newText: string
+): Promise<boolean> {
+  const entryId = rawEntry.id;
+
+  // Strategy 1: Try updateEntry API
+  try {
+    await (api.v1.lorebook as any).updateEntry(entryId, {
+      displayName: newDisplayName,
+      keys: newKeys,
+      text: newText,
+    });
+    api.v1.log(`${LOG_PREFIX} Updated entry (full) via updateEntry API: ${newDisplayName}`);
+    return true;
+  } catch (_) {
+    api.v1.log(`${LOG_PREFIX} updateEntry API not available for full update, trying direct mutation`);
+  }
+
+  // Strategy 2: Try direct mutation + save
+  try {
+    rawEntry.displayName = newDisplayName;
+    rawEntry.keys = newKeys;
+    rawEntry.text = newText;
+    if (typeof rawEntry.save === 'function') {
+      await rawEntry.save();
+      api.v1.log(`${LOG_PREFIX} Updated entry (full) via direct mutation: ${newDisplayName}`);
+      return true;
+    }
+  } catch (_) {
+    api.v1.log(`${LOG_PREFIX} Direct mutation failed for full update, falling back to delete + recreate`);
+  }
+
+  // Strategy 3: Delete + recreate
+  try {
+    await (api.v1.lorebook as any).deleteEntry(entryId);
+
+    const recreated: any = {
+      displayName: newDisplayName,
+      text: newText,
+      keys: newKeys,
+      enabled: rawEntry.enabled !== false,
+    };
+    if (rawEntry.category) {
+      recreated.category = rawEntry.category;
+    }
+
+    await (api.v1.lorebook as any).createEntry(recreated);
+    api.v1.log(`${LOG_PREFIX} Updated entry (full) via delete+recreate: ${newDisplayName}`);
+    return true;
+  } catch (e) {
+    api.v1.error(`${LOG_PREFIX} All full update strategies failed for ${newDisplayName}:`, e);
+    return false;
+  }
+}
+
 // ============================================================================
 // JSON RECOVERY UTILITIES
 // ============================================================================
@@ -389,18 +474,33 @@ function generateId(): string {
  */
 async function identifyLoreElements(
   text: string,
-  settings: ScriptSettings
-): Promise<Array<{ name: string; category: LoreCategory }>> {
-  // Cap input text
+  settings: ScriptSettings,
+  existingEntryNames: string[] = []
+): Promise<Array<{ name: string; category: LoreCategory; mergesWith?: string }>> {
+  // Build existing entries line for prompt (cap at 30 names)
+  const existingLine = existingEntryNames.length > 0
+    ? `\nEXISTING ENTRIES: ${existingEntryNames.slice(0, 30).join(', ')}\n`
+    : '';
+
+  // Cap input text, reducing budget by existing entries list size
+  const textBudget = MAX_INPUT_TEXT - existingLine.length;
   let processText = text;
-  if (text.length > MAX_INPUT_TEXT) {
-    processText = text.slice(-MAX_INPUT_TEXT);
-    api.v1.log(`${LOG_PREFIX} Text truncated to ${MAX_INPUT_TEXT} chars for identification`);
+  if (text.length > textBudget) {
+    processText = text.slice(-textBudget);
+    api.v1.log(`${LOG_PREFIX} Text truncated to ${textBudget} chars for identification`);
   }
 
   // Build category list from enabled settings
   const enabledCats = ALL_CATEGORIES.filter(c => settings.enabledCategories[c]);
   if (enabledCats.length === 0) return [];
+
+  const mergeInstruction = existingEntryNames.length > 0
+    ? `\nIf an element is the same entity as an existing entry (e.g., a real name revealed for a described character), set "mergesWith" to that existing entry name. Otherwise set "mergesWith" to null.`
+    : '';
+
+  const mergeField = existingEntryNames.length > 0
+    ? ',"mergesWith":"existing entry name or null"'
+    : '';
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     {
@@ -412,13 +512,13 @@ async function identifyLoreElements(
       content: `Analyze this story text and identify the most important elements that should be tracked in a lorebook.
 
 Categories to look for: ${enabledCats.join(', ')}
-
+${existingLine}
 STORY TEXT:
 ${processText}
 
-List up to ${MAX_ELEMENTS_PER_SCAN} elements. For each, provide the name and category.
+List up to ${MAX_ELEMENTS_PER_SCAN} elements. For each, provide the name and category.${mergeInstruction}
 Output ONLY this JSON format, no other text:
-{"elements":[{"name":"Element Name","category":"character"}]}`
+{"elements":[{"name":"Element Name","category":"character"${mergeField}}]}`
     }
   ];
 
@@ -444,6 +544,9 @@ Output ONLY this JSON format, no other text:
           .map((el: any) => ({
             name: el.name,
             category: el.category as LoreCategory,
+            mergesWith: (typeof el.mergesWith === 'string' && el.mergesWith !== 'null' && el.mergesWith.length > 0)
+              ? el.mergesWith
+              : undefined,
           }));
       }
     }
@@ -466,7 +569,8 @@ async function generateLoreEntryFromElement(
   name: string,
   category: LoreCategory,
   text: string,
-  settings: ScriptSettings
+  settings: ScriptSettings,
+  existingEntryNames: string[] = []
 ): Promise<PendingLoreEntry | null> {
   // Use recent text focused on the element
   let contextText = text;
@@ -488,6 +592,14 @@ async function generateLoreEntryFromElement(
       break;
   }
 
+  const otherEntriesLine = existingEntryNames.length > 0
+    ? `\nOther tracked entries: ${existingEntryNames.slice(0, 20).join(', ')}\n`
+    : '';
+
+  const relationshipInstruction = existingEntryNames.length > 0
+    ? ' If this element has clear relationships to other tracked entries, add a brief "Related:" line at the end of the text and include related entry names as extra keys.'
+    : '';
+
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     {
       role: 'system',
@@ -496,11 +608,11 @@ async function generateLoreEntryFromElement(
     {
       role: 'user',
       content: `Create a lorebook entry for this ${category}: "${name}"
-
+${otherEntriesLine}
 Based on this story context:
 ${contextText}
 
-${detailInstructions} Include only information established in the story. Provide 2-4 short keywords or aliases that would trigger this entry.
+${detailInstructions} Include only information established in the story. Provide 2-4 short keywords or aliases that would trigger this entry.${relationshipInstruction}
 
 Output ONLY this JSON format, no other text:
 {"displayName":"Full Name","keys":["key1","key2"],"text":"Entry text here.","confidence":3}`
@@ -519,11 +631,14 @@ Output ONLY this JSON format, no other text:
       const parsed = recoverJSON(content);
 
       if (parsed && typeof parsed.displayName === 'string') {
+        const keys = Array.isArray(parsed.keys)
+          ? parsed.keys.filter((k: any) => typeof k === 'string').slice(0, 6)
+          : [name];
         return {
           id: generateId(),
           category,
           displayName: parsed.displayName || name,
-          keys: Array.isArray(parsed.keys) ? parsed.keys.filter((k: any) => typeof k === 'string') : [name],
+          keys,
           text: typeof parsed.text === 'string' ? parsed.text : '',
           confidence: typeof parsed.confidence === 'number' ? Math.min(5, Math.max(1, parsed.confidence)) : 3,
           createdAt: Date.now(),
@@ -661,19 +776,22 @@ async function deduplicateElements(
 interface PartitionResult {
   newElements: Array<{ name: string; category: LoreCategory }>;
   existingElements: Array<{ name: string; category: LoreCategory; entry: ExistingLoreEntry }>;
+  mergeElements: Array<{ name: string; category: LoreCategory; mergeTarget: string; entry: ExistingLoreEntry }>;
 }
 
 /**
- * Partitions identified elements into "new" (not in lorebook) and "existing" (match a lorebook entry).
- * Elements matching pending entries, pending updates, rejected names, or dismissed update names are excluded from both.
+ * Partitions identified elements into "new" (not in lorebook), "existing" (match a lorebook entry),
+ * and "merge" (LLM detected as same entity as an existing entry).
+ * Elements matching pending entries, pending updates, pending merges, rejected names,
+ * or dismissed update names are excluded from all lists.
  */
 async function partitionElements(
-  elements: Array<{ name: string; category: LoreCategory }>,
+  elements: Array<{ name: string; category: LoreCategory; mergesWith?: string }>,
   storage: ScriptStorage
 ): Promise<PartitionResult> {
   const existingEntries = await getExistingLoreEntries();
 
-  // Build sets of names to exclude entirely (pending, rejected, dismissed, pending updates)
+  // Build sets of names to exclude entirely (pending, rejected, dismissed, pending updates, pending merges)
   const excludeNames = new Set<string>();
 
   for (const pending of storage.pendingEntries) {
@@ -690,6 +808,13 @@ async function partitionElements(
     }
   }
 
+  // Build set of existing entries already targeted by pending merges
+  const pendingMergeTargets = new Set<string>();
+  for (const merge of storage.pendingMerges) {
+    excludeNames.add(merge.newName.toLowerCase());
+    pendingMergeTargets.add(merge.existingDisplayName.toLowerCase());
+  }
+
   for (const rejected of storage.rejectedNames) {
     excludeNames.add(rejected.toLowerCase());
   }
@@ -697,6 +822,11 @@ async function partitionElements(
   for (const dismissed of storage.dismissedUpdateNames) {
     excludeNames.add(dismissed.toLowerCase());
   }
+
+  // Build set of rejected merge pairs for lookup
+  const rejectedMergePairs = new Set<string>(
+    storage.rejectedMergeNames.map(p => p.toLowerCase())
+  );
 
   // Build a map of lorebook entry names/keys to their entry for matching
   const entryByName = new Map<string, ExistingLoreEntry>();
@@ -713,6 +843,7 @@ async function partitionElements(
 
   const newElements: Array<{ name: string; category: LoreCategory }> = [];
   const existingElements: Array<{ name: string; category: LoreCategory; entry: ExistingLoreEntry }> = [];
+  const mergeElements: Array<{ name: string; category: LoreCategory; mergeTarget: string; entry: ExistingLoreEntry }> = [];
 
   for (const el of elements) {
     const nameLower = el.name.toLowerCase();
@@ -720,16 +851,45 @@ async function partitionElements(
     // Skip if in any exclude list
     if (excludeNames.has(nameLower)) continue;
 
-    // Check if it matches an existing lorebook entry
+    // Check if mergesWith is set and points to a valid existing entry
+    if (el.mergesWith) {
+      const mergePairKey = `${nameLower}->${el.mergesWith.toLowerCase()}`;
+
+      // If this merge pair was rejected, treat as new element instead
+      if (rejectedMergePairs.has(mergePairKey)) {
+        newElements.push({ name: el.name, category: el.category });
+        continue;
+      }
+
+      // Look up the merge target in existing entries
+      const mergeTarget = entryByName.get(el.mergesWith.toLowerCase());
+      if (mergeTarget) {
+        // Skip if this target already has a pending merge
+        const targetName = (mergeTarget.displayName || el.mergesWith).toLowerCase();
+        if (pendingMergeTargets.has(targetName)) {
+          newElements.push({ name: el.name, category: el.category });
+          continue;
+        }
+        mergeElements.push({
+          name: el.name,
+          category: el.category,
+          mergeTarget: mergeTarget.displayName || el.mergesWith,
+          entry: mergeTarget,
+        });
+        continue;
+      }
+    }
+
+    // Check if it matches an existing lorebook entry (exact match)
     const matchedEntry = entryByName.get(nameLower);
     if (matchedEntry) {
       existingElements.push({ name: el.name, category: el.category, entry: matchedEntry });
     } else {
-      newElements.push(el);
+      newElements.push({ name: el.name, category: el.category });
     }
   }
 
-  return { newElements, existingElements };
+  return { newElements, existingElements, mergeElements };
 }
 
 // ============================================================================
@@ -1266,6 +1426,208 @@ async function clearDismissedUpdateNames(): Promise<void> {
   if (panelUpdateFn) await panelUpdateFn();
 }
 
+/**
+ * Accept a pending merge: update the existing lorebook entry with merged data.
+ */
+async function acceptMerge(mergeId: string): Promise<void> {
+  const storage = await getStorage();
+  const mergeIndex = storage.pendingMerges.findIndex(m => m.id === mergeId);
+  if (mergeIndex === -1) {
+    api.v1.ui.toast('Merge not found', { autoClose: 2000, type: 'error' });
+    return;
+  }
+
+  const merge = storage.pendingMerges[mergeIndex];
+
+  // Use edited values if in edit mode
+  const displayName = (editingMergeId === mergeId && editingMergeDisplayName)
+    ? editingMergeDisplayName
+    : merge.proposedDisplayName;
+  const keys = (editingMergeId === mergeId && editingMergeKeys)
+    ? editingMergeKeys.split(',').map(k => k.trim()).filter(k => k.length > 0)
+    : merge.proposedKeys;
+  const text = (editingMergeId === mergeId && editingMergeText)
+    ? editingMergeText
+    : merge.proposedText;
+
+  // Look up raw lorebook entry by existingDisplayName (fallback: search keys)
+  const rawEntries = await getRawLoreEntries();
+  let rawEntry = rawEntries.find((e: any) => {
+    const name = (e.displayName || '').toLowerCase();
+    return name === merge.existingDisplayName.toLowerCase();
+  });
+
+  if (!rawEntry) {
+    // Fallback: search by keys in case a prior merge renamed it
+    rawEntry = rawEntries.find((e: any) => {
+      const entryKeys = (e.keys || []).map((k: string) => k.toLowerCase());
+      return entryKeys.includes(merge.existingDisplayName.toLowerCase());
+    });
+  }
+
+  if (!rawEntry) {
+    api.v1.ui.toast(`Entry "${merge.existingDisplayName}" no longer exists in lorebook`, { autoClose: 3000, type: 'error' });
+    storage.pendingMerges.splice(mergeIndex, 1);
+    await saveStorage(storage);
+    if (editingMergeId === mergeId) {
+      editingMergeId = null;
+      editingMergeDisplayName = '';
+      editingMergeKeys = '';
+      editingMergeText = '';
+    }
+    if (panelUpdateFn) await panelUpdateFn();
+    return;
+  }
+
+  const success = await updateLorebookEntryFull(rawEntry, displayName, keys, text);
+
+  if (success) {
+    storage.pendingMerges.splice(mergeIndex, 1);
+    await saveStorage(storage);
+    if (editingMergeId === mergeId) {
+      editingMergeId = null;
+      editingMergeDisplayName = '';
+      editingMergeKeys = '';
+      editingMergeText = '';
+    }
+    api.v1.ui.toast(`Merged "${merge.newName}" into "${displayName}"`, { autoClose: 2000, type: 'success' });
+  } else {
+    api.v1.ui.toast(`Failed to merge "${merge.newName}"`, { autoClose: 3000, type: 'error' });
+  }
+
+  if (panelUpdateFn) await panelUpdateFn();
+}
+
+/**
+ * Reject a pending merge: store the pair to prevent re-proposal.
+ */
+async function rejectMerge(mergeId: string): Promise<void> {
+  const storage = await getStorage();
+  const mergeIndex = storage.pendingMerges.findIndex(m => m.id === mergeId);
+  if (mergeIndex === -1) return;
+
+  const merge = storage.pendingMerges[mergeIndex];
+  storage.pendingMerges.splice(mergeIndex, 1);
+  storage.rejectedMergeNames.push(`${merge.newName.toLowerCase()}->${merge.existingDisplayName.toLowerCase()}`);
+  await saveStorage(storage);
+
+  if (editingMergeId === mergeId) {
+    editingMergeId = null;
+    editingMergeDisplayName = '';
+    editingMergeKeys = '';
+    editingMergeText = '';
+  }
+
+  api.v1.ui.toast(`Rejected merge for "${merge.newName}"`, { autoClose: 2000 });
+  if (panelUpdateFn) await panelUpdateFn();
+}
+
+/**
+ * Accept all pending merges with rate-limited lorebook writes.
+ */
+async function acceptAllMerges(): Promise<void> {
+  const storage = await getStorage();
+  if (storage.pendingMerges.length === 0) {
+    api.v1.ui.toast('No pending merges', { autoClose: 2000 });
+    return;
+  }
+
+  api.v1.ui.toast(`Applying ${storage.pendingMerges.length} merges...`, { autoClose: 2000 });
+
+  let applied = 0;
+  let failed = 0;
+
+  const merges = [...storage.pendingMerges];
+  for (let i = 0; i < merges.length; i++) {
+    const merge = merges[i];
+
+    if (i > 0) {
+      await new Promise<void>(resolve => api.v1.timers.setTimeout(() => resolve(), 500));
+    }
+
+    const rawEntries = await getRawLoreEntries();
+    let rawEntry = rawEntries.find((e: any) => {
+      const name = (e.displayName || '').toLowerCase();
+      return name === merge.existingDisplayName.toLowerCase();
+    });
+
+    if (!rawEntry) {
+      rawEntry = rawEntries.find((e: any) => {
+        const entryKeys = (e.keys || []).map((k: string) => k.toLowerCase());
+        return entryKeys.includes(merge.existingDisplayName.toLowerCase());
+      });
+    }
+
+    if (rawEntry) {
+      // Use edited values if editing this merge
+      const displayName = (editingMergeId === merge.id && editingMergeDisplayName)
+        ? editingMergeDisplayName
+        : merge.proposedDisplayName;
+      const keys = (editingMergeId === merge.id && editingMergeKeys)
+        ? editingMergeKeys.split(',').map(k => k.trim()).filter(k => k.length > 0)
+        : merge.proposedKeys;
+      const text = (editingMergeId === merge.id && editingMergeText)
+        ? editingMergeText
+        : merge.proposedText;
+
+      const success = await updateLorebookEntryFull(
+        rawEntry,
+        displayName,
+        keys,
+        text
+      );
+      if (success) {
+        applied++;
+      } else {
+        failed++;
+      }
+    } else {
+      failed++;
+    }
+  }
+
+  const processedIds = new Set(merges.map(m => m.id));
+  const s = await getStorage();
+  s.pendingMerges = s.pendingMerges.filter(m => !processedIds.has(m.id));
+  await saveStorage(s);
+  editingMergeId = null;
+  editingMergeDisplayName = '';
+  editingMergeKeys = '';
+  editingMergeText = '';
+
+  const msg = failed > 0
+    ? `Applied ${applied}, failed ${failed}`
+    : `Applied ${applied} merges`;
+  api.v1.ui.toast(msg, { autoClose: 3000, type: failed > 0 ? 'error' : 'success' });
+  if (panelUpdateFn) await panelUpdateFn();
+}
+
+/**
+ * Clear all pending merges without applying.
+ */
+async function clearPendingMerges(): Promise<void> {
+  const storage = await getStorage();
+  storage.pendingMerges = [];
+  editingMergeId = null;
+  editingMergeDisplayName = '';
+  editingMergeKeys = '';
+  editingMergeText = '';
+  await saveStorage(storage);
+  api.v1.ui.toast('Pending merges cleared', { autoClose: 2000 });
+  if (panelUpdateFn) await panelUpdateFn();
+}
+
+/**
+ * Clear the rejected merge names list.
+ */
+async function clearRejectedMergeNames(): Promise<void> {
+  const storage = await getStorage();
+  storage.rejectedMergeNames = [];
+  await saveStorage(storage);
+  api.v1.ui.toast('Rejected merge names cleared', { autoClose: 2000 });
+  if (panelUpdateFn) await panelUpdateFn();
+}
+
 // ============================================================================
 // MAIN PROCESSING
 // ============================================================================
@@ -1324,10 +1686,16 @@ async function scanForLore(fullScan: boolean = false): Promise<void> {
     api.v1.log(`${LOG_PREFIX} Scanning ${storyText.length} chars for lore elements...`);
     api.v1.ui.toast('Scanning for lore elements...', { autoClose: 2000 });
 
+    // Fetch existing entry names once for the entire scan
+    const existingEntries = await getExistingLoreEntries();
+    const existingEntryNames = existingEntries
+      .map(e => e.displayName)
+      .filter(n => n.length > 0);
+
     // Pass 1: Identify elements
     scanPhase = 'identifying';
     if (panelUpdateFn) await panelUpdateFn();
-    const elements = await identifyLoreElements(storyText, storage.settings);
+    const elements = await identifyLoreElements(storyText, storage.settings, existingEntryNames);
 
     if (elements.length === 0) {
       api.v1.log(`${LOG_PREFIX} No elements identified`);
@@ -1337,10 +1705,10 @@ async function scanForLore(fullScan: boolean = false): Promise<void> {
 
     api.v1.log(`${LOG_PREFIX} Identified ${elements.length} elements, partitioning...`);
 
-    // Partition into new vs existing
-    const { newElements, existingElements } = await partitionElements(elements, storage);
+    // Partition into new vs existing vs merge
+    const { newElements, existingElements, mergeElements } = await partitionElements(elements, storage);
 
-    if (newElements.length === 0 && existingElements.length === 0) {
+    if (newElements.length === 0 && existingElements.length === 0 && mergeElements.length === 0) {
       api.v1.log(`${LOG_PREFIX} All elements already known or excluded`);
       api.v1.ui.toast('No new lore elements (all already tracked)', { autoClose: 2000 });
       return;
@@ -1367,7 +1735,8 @@ async function scanForLore(fullScan: boolean = false): Promise<void> {
           element.name,
           element.category,
           storyText,
-          storage.settings
+          storage.settings,
+          existingEntryNames
         );
 
         if (entry && entry.text.length > 0) {
@@ -1383,14 +1752,70 @@ async function scanForLore(fullScan: boolean = false): Promise<void> {
       }
     }
 
-    // Pass 3: Detect updates for existing entries
+    // Merge phase: Process identity merges (shares budget with update detection)
+    let mergesFound = 0;
+    const mergeCount = Math.min(mergeElements.length, MAX_UPDATES_PER_SCAN);
+    if (mergeCount > 0) {
+      scanPhase = 'processing-merges';
+      if (panelUpdateFn) await panelUpdateFn();
+      api.v1.log(`${LOG_PREFIX} Processing ${mergeCount} identity merges...`);
+
+      for (let i = 0; i < mergeCount; i++) {
+        const { name, category, mergeTarget, entry } = mergeElements[i];
+
+        // Delay between calls
+        await new Promise<void>(resolve => api.v1.timers.setTimeout(() => resolve(), INTER_CALL_DELAY));
+
+        // Use detectEntryUpdate to get merged text
+        const updatedText = await detectEntryUpdate(
+          entry.displayName || mergeTarget,
+          entry.text,
+          storyText,
+          storage.settings
+        );
+
+        // Build merged keys: existing keys + old displayName as key (deduped)
+        const mergedKeysSet = new Set<string>(entry.keys.map(k => k.toLowerCase()));
+        if (entry.displayName) {
+          mergedKeysSet.add(entry.displayName.toLowerCase());
+        }
+        const mergedKeys = Array.from(mergedKeysSet).map(k => {
+          // Preserve original casing from existing keys where possible
+          const original = entry.keys.find(ek => ek.toLowerCase() === k);
+          return original || (k === entry.displayName?.toLowerCase() ? entry.displayName : k);
+        }).slice(0, 6);
+
+        const pendingMerge: PendingLoreMerge = {
+          id: generateId(),
+          newName: name,
+          newCategory: category,
+          existingDisplayName: entry.displayName || mergeTarget,
+          existingKeys: entry.keys,
+          existingText: entry.text,
+          proposedDisplayName: name,
+          proposedKeys: mergedKeys,
+          proposedText: updatedText || entry.text,
+          createdAt: Date.now(),
+        };
+
+        const currentStorage = await getStorage();
+        currentStorage.pendingMerges.push(pendingMerge);
+        await saveStorage(currentStorage);
+        mergesFound++;
+
+        if (panelUpdateFn) await panelUpdateFn();
+      }
+    }
+
+    // Pass 3: Detect updates for existing entries (budget reduced by merge count)
     let updatesFound = 0;
-    if (existingElements.length > 0 && storage.settings.autoDetectUpdates) {
+    const updateBudget = Math.max(0, MAX_UPDATES_PER_SCAN - mergeCount);
+    if (existingElements.length > 0 && storage.settings.autoDetectUpdates && updateBudget > 0) {
       scanPhase = 'checking-updates';
       if (panelUpdateFn) await panelUpdateFn();
-      api.v1.log(`${LOG_PREFIX} Checking ${Math.min(existingElements.length, MAX_UPDATES_PER_SCAN)} existing entries for updates...`);
+      api.v1.log(`${LOG_PREFIX} Checking ${Math.min(existingElements.length, updateBudget)} existing entries for updates...`);
 
-      const toCheck = existingElements.slice(0, MAX_UPDATES_PER_SCAN);
+      const toCheck = existingElements.slice(0, updateBudget);
       for (let i = 0; i < toCheck.length; i++) {
         const { name, category, entry } = toCheck[i];
 
@@ -1428,6 +1853,7 @@ async function scanForLore(fullScan: boolean = false): Promise<void> {
     // Summary toast
     const parts: string[] = [];
     if (generated > 0) parts.push(`${generated} new entries`);
+    if (mergesFound > 0) parts.push(`${mergesFound} merges`);
     if (updatesFound > 0) parts.push(`${updatesFound} updates`);
 
     if (parts.length > 0) {
@@ -1696,6 +2122,7 @@ async function createUIPanel(): Promise<void> {
       let scanText = 'Scanning story for lore elements...';
       if (scanPhase === 'identifying') scanText = 'Identifying lore elements...';
       else if (scanPhase === 'generating') scanText = 'Generating new entries...';
+      else if (scanPhase === 'processing-merges') scanText = 'Processing identity merges...';
       else if (scanPhase === 'checking-updates') scanText = 'Checking for entry updates...';
 
       content.push(
@@ -1891,6 +2318,218 @@ async function createUIPanel(): Promise<void> {
         title: `Pending Entries (${pendingEntries.length})`,
         initialCollapsed: false,
         content: pendingContent,
+      })
+    );
+
+    // Pending merges section
+    const { pendingMerges } = storage;
+    const mergesContent: any[] = [];
+
+    if (pendingMerges.length > 0) {
+      // Action buttons row
+      mergesContent.push(
+        api.v1.ui.part.row({
+          content: [
+            api.v1.ui.part.button({
+              text: 'Apply All',
+              callback: async () => {
+                await acceptAllMerges();
+              },
+              style: { flex: '1', marginRight: '4px', backgroundColor: '#f59e0b' }
+            }),
+            api.v1.ui.part.button({
+              text: 'Clear',
+              callback: async () => {
+                await clearPendingMerges();
+              },
+              style: { flex: '1', backgroundColor: '#444' }
+            }),
+          ],
+          style: { marginBottom: '8px' }
+        })
+      );
+
+      for (const merge of pendingMerges) {
+        const catLabel = CATEGORY_LABELS[merge.newCategory] || 'UNKNOWN';
+        const isEditingMerge = editingMergeId === merge.id;
+
+        const mergeContent: any[] = [
+          // Header: MERGE: "old" -> "new" with category badge
+          api.v1.ui.part.row({
+            content: [
+              api.v1.ui.part.text({
+                text: catLabel,
+                style: {
+                  fontSize: '10px',
+                  color: '#f59e0b',
+                  fontWeight: 'bold',
+                  backgroundColor: '#f59e0b22',
+                  padding: '2px 6px',
+                  borderRadius: '4px',
+                  marginRight: '8px',
+                }
+              }),
+              api.v1.ui.part.text({
+                text: `MERGE: "${merge.existingDisplayName}" → "${merge.newName}"`,
+                style: { fontWeight: 'bold', flex: '1', fontSize: '12px' }
+              }),
+            ],
+            style: { marginBottom: '6px' }
+          }),
+
+          // Current entry info
+          api.v1.ui.part.text({
+            text: 'Current:',
+            style: { fontSize: '11px', color: '#888', marginBottom: '2px' }
+          }),
+          api.v1.ui.part.text({
+            text: `${merge.existingDisplayName} | Keys: ${merge.existingKeys.join(', ')}`,
+            style: { fontSize: '11px', color: '#666', marginBottom: '2px' }
+          }),
+          api.v1.ui.part.text({
+            text: merge.existingText.length > 100 ? merge.existingText.slice(0, 100) + '...' : merge.existingText,
+            style: { fontSize: '11px', color: '#666', marginBottom: '8px', lineHeight: '1.3' }
+          }),
+        ];
+
+        if (isEditingMerge) {
+          // Edit mode: editable fields for displayName, keys, text
+          mergeContent.push(
+            api.v1.ui.part.text({
+              text: 'Proposed name:',
+              style: { fontSize: '11px', color: '#888', marginBottom: '2px' }
+            }),
+            api.v1.ui.part.textInput({
+              initialValue: editingMergeDisplayName || merge.proposedDisplayName,
+              placeholder: 'Display name...',
+              onChange: (value: string) => {
+                editingMergeDisplayName = value;
+              },
+              style: { marginBottom: '6px', fontSize: '12px' }
+            }),
+            api.v1.ui.part.text({
+              text: 'Proposed keys (comma-separated):',
+              style: { fontSize: '11px', color: '#888', marginBottom: '2px' }
+            }),
+            api.v1.ui.part.textInput({
+              initialValue: editingMergeKeys || merge.proposedKeys.join(', '),
+              placeholder: 'key1, key2, ...',
+              onChange: (value: string) => {
+                editingMergeKeys = value;
+              },
+              style: { marginBottom: '6px', fontSize: '12px' }
+            }),
+            api.v1.ui.part.text({
+              text: 'Proposed text:',
+              style: { fontSize: '11px', color: '#888', marginBottom: '2px' }
+            }),
+            api.v1.ui.part.multilineTextInput({
+              initialValue: editingMergeText || merge.proposedText,
+              placeholder: 'Edit merged entry text...',
+              onChange: (value: string) => {
+                editingMergeText = value;
+              },
+              style: { marginBottom: '8px', fontSize: '12px', minHeight: '80px' }
+            }),
+            api.v1.ui.part.row({
+              content: [
+                api.v1.ui.part.button({
+                  text: 'Apply',
+                  callback: async () => {
+                    await acceptMerge(merge.id);
+                  },
+                  style: { flex: '1', marginRight: '4px', backgroundColor: '#f59e0b' }
+                }),
+                api.v1.ui.part.button({
+                  text: 'Cancel',
+                  callback: async () => {
+                    editingMergeId = null;
+                    editingMergeDisplayName = '';
+                    editingMergeKeys = '';
+                    editingMergeText = '';
+                    if (panelUpdateFn) await panelUpdateFn();
+                  },
+                  style: { flex: '1', backgroundColor: '#444' }
+                }),
+              ],
+              style: {}
+            })
+          );
+        } else {
+          // Preview mode: proposed values + Apply/Edit/Reject
+          mergeContent.push(
+            api.v1.ui.part.text({
+              text: 'Proposed:',
+              style: { fontSize: '11px', color: '#888', marginBottom: '2px' }
+            }),
+            api.v1.ui.part.text({
+              text: `${merge.proposedDisplayName} | Keys: ${merge.proposedKeys.join(', ')}`,
+              style: { fontSize: '11px', color: '#f59e0b', marginBottom: '2px' }
+            }),
+            api.v1.ui.part.text({
+              text: merge.proposedText.length > 200 ? merge.proposedText.slice(0, 200) + '...' : merge.proposedText,
+              style: { fontSize: '12px', marginBottom: '8px', color: '#ccc', lineHeight: '1.4' }
+            }),
+            api.v1.ui.part.row({
+              content: [
+                api.v1.ui.part.button({
+                  text: 'Apply',
+                  callback: async () => {
+                    await acceptMerge(merge.id);
+                  },
+                  style: { flex: '1', marginRight: '4px', backgroundColor: '#f59e0b' }
+                }),
+                api.v1.ui.part.button({
+                  text: 'Edit',
+                  callback: async () => {
+                    editingMergeId = merge.id;
+                    editingMergeDisplayName = merge.proposedDisplayName;
+                    editingMergeKeys = merge.proposedKeys.join(', ');
+                    editingMergeText = merge.proposedText;
+                    if (panelUpdateFn) await panelUpdateFn();
+                  },
+                  style: { flex: '1', marginRight: '4px', backgroundColor: '#555' }
+                }),
+                api.v1.ui.part.button({
+                  text: 'Reject',
+                  callback: async () => {
+                    await rejectMerge(merge.id);
+                  },
+                  style: { flex: '1', backgroundColor: '#ff6b6b' }
+                }),
+              ],
+              style: {}
+            })
+          );
+        }
+
+        mergesContent.push(
+          api.v1.ui.part.container({
+            content: mergeContent,
+            style: {
+              padding: '10px',
+              backgroundColor: '#1a1a0a',
+              borderRadius: '8px',
+              marginBottom: '8px',
+              borderLeft: '3px solid #f59e0b',
+            }
+          })
+        );
+      }
+    } else {
+      mergesContent.push(
+        api.v1.ui.part.text({
+          text: 'No pending merges',
+          style: { color: '#666', textAlign: 'center', padding: '12px' }
+        })
+      );
+    }
+
+    content.push(
+      api.v1.ui.part.collapsibleSection({
+        title: `Pending Merges (${pendingMerges.length})`,
+        initialCollapsed: pendingMerges.length === 0,
+        content: mergesContent,
       })
     );
 
@@ -2247,6 +2886,24 @@ async function createUIPanel(): Promise<void> {
                 text: 'Clear',
                 callback: async () => {
                   await clearDismissedUpdateNames();
+                },
+                style: { marginTop: '0px', backgroundColor: '#444', fontSize: '11px' }
+              }),
+            ],
+            style: {}
+          }),
+
+          // Rejected merges
+          api.v1.ui.part.row({
+            content: [
+              api.v1.ui.part.text({
+                text: `Rejected merges (${storage.rejectedMergeNames.length}):`,
+                style: { flex: '1', marginTop: '4px', fontSize: '12px' }
+              }),
+              api.v1.ui.part.button({
+                text: 'Clear',
+                callback: async () => {
+                  await clearRejectedMergeNames();
                 },
                 style: { marginTop: '0px', backgroundColor: '#444', fontSize: '11px' }
               }),

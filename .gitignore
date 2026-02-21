@@ -1,0 +1,8 @@
+.DS_Store
+.claude-dev-helper/
+.plugin-config/
+suspended-screenshot.png
+
+# Claude Code
+CLAUDE.md
+.claude/

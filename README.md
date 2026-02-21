@@ -12,6 +12,8 @@ A NovelAI Script Plugin that automatically analyzes story content and generates 
 - **Batch accept** — Accept all pending entries at once with rate-limited lorebook writes
 - **Category filtering** — Enable/disable which element categories to scan for
 - **Detail level control** — Brief (1-2 sentences), Standard (2-4), or Detailed (4-6)
+- **Identity merging** — Detects when a new element is the same entity as an existing entry (e.g., a real name revealed for a described character) and proposes merging them
+- **Relationship grouping** — Cross-references related entries via "Related:" text lines and shared activation keys
 - **Auto-detect updates** — Scans existing lorebook entries for new story information and proposes updates
 - **Rejected names tracking** — Remembers rejected names to avoid re-suggesting them
 - **Auto-categorization** — All created entries filed under a "Lore Creator" lorebook category
@@ -48,6 +50,20 @@ For each entry you can:
 - **Accept** — Write the entry to your lorebook
 - **Edit** — Modify the text before accepting
 - **Reject** — Dismiss the entry and remember the name to avoid re-suggesting
+
+### Reviewing Identity Merges
+
+When a scan detects that a new element is actually the same entity as an existing lorebook entry (e.g., "the wiry man" is later revealed to be "David Herbert"), merge proposals appear in the **Pending Merges** section (amber-themed). Each shows:
+- The existing entry name and the new name
+- Current entry data (name, keys, text)
+- Proposed merged data (new display name, combined keys with old name as a key, updated text)
+
+For each merge you can:
+- **Apply** — Update the existing lorebook entry with merged data
+- **Edit** — Modify the proposed display name, keys, and text before applying
+- **Reject** — Discard the merge (the pair is remembered so it won't be re-proposed)
+
+Use **Apply All** to batch-apply all pending merges, or **Clear** to discard them all. Rejected merge pairs can be cleared in Settings to re-enable detection.
 
 ### Reviewing Entry Updates
 
@@ -109,22 +125,43 @@ The Enrich Entry feature also uses a two-pass approach:
 
 Lorebook updates use a three-strategy fallback: `updateEntry` API → direct mutation + save → delete + recreate.
 
+### Identity Merging
+
+During identification (Pass 1), the LLM receives names of existing lorebook entries and can flag new elements as aliases of existing entries via a `mergesWith` field. When detected:
+
+1. The existing entry is looked up in the lorebook
+2. `detectEntryUpdate` generates merged text incorporating new story information
+3. Keys are combined (existing keys + old displayName as a new key, capped at 6)
+4. A merge proposal is created for review before any lorebook changes are made
+
+Rejected merges are stored as pairs (e.g., "david herbert->wiry man") so the same merge won't be re-proposed.
+
+### Relationship Grouping
+
+During entry generation (Pass 2), the LLM receives names of other tracked entries and can:
+- Add a "Related:" line at the end of entry text linking to related entries
+- Include related entry names as extra activation keys (capped at 6 total keys)
+
+This enables cross-referencing between characters, factions, locations, and other related elements.
+
 ### Auto-Detect Updates
 
-After generating new entries, the scan checks up to 3 existing lorebook entries for new information:
+After processing merges, the scan checks remaining budget of existing lorebook entries for new information:
 
-1. **Partition** — Identified elements are split into "new" (not in lorebook) and "existing" (match a lorebook entry)
-2. **Detect** (250 max tokens per call) — For each existing element, asks if the story reveals new info not in the current entry
-3. If new info is found, creates a pending update with the proposed text for review
+1. **Partition** — Identified elements are split into "new" (not in lorebook), "existing" (match a lorebook entry), and "merge" (alias of existing entry)
+2. **Merge** — Process identity merges first (shares budget with update detection)
+3. **Detect** (250 max tokens per call) — For remaining existing elements, asks if the story reveals new info not in the current entry
+4. If new info is found, creates a pending update with the proposed text for review
 
-Worst-case scan: 1 (identify) + 5 (new entries) + 3 (update checks) = 9 LLM calls, ~9s with delays.
+The merge + update phases share a budget of 3 LLM calls. Worst-case scan: 1 (identify) + 5 (new entries) + 3 (merge/update checks) = 9 LLM calls, ~9s with delays.
 
 ### Deduplication & Partitioning
 
 Before generating entries, the plugin partitions identified elements by checking:
 1. Existing lorebook entries (by display name and keys) — routed to update detection
-2. Pending entries and pending updates already in the queue — excluded
-3. Previously rejected names and dismissed update names — excluded
+2. Elements with `mergesWith` pointing to valid existing entries — routed to merge processing
+3. Pending entries, pending updates, and pending merges already in the queue — excluded
+4. Previously rejected names, dismissed update names, and rejected merge pairs — excluded
 
 All matching is case-insensitive.
 
